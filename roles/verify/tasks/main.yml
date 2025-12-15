@@ -1,0 +1,143 @@
+---
+- name: Check if services are running
+  systemd:
+    name: "{{ item }}"
+  register: service_status
+  loop:
+    - etcd
+    - patroni
+  ignore_errors: yes
+
+- name: Display service status
+  debug:
+    msg: "{{ item.name }} is {{ item.status.ActiveState if item.status is defined else 'NOT FOUND' }}"
+  loop: "{{ service_status.results }}"
+
+- name: Check etcd cluster health
+  command: /usr/local/bin/etcdctl --endpoints=http://localhost:2379 endpoint health
+  register: etcd_health
+  failed_when: false
+
+- name: Display etcd health
+  debug:
+    msg: "etcd health: {{ 'OK' if etcd_health.rc == 0 else 'FAILED' }}"
+
+- name: Check Patroni API response
+  uri:
+    url: "http://{{ ansible_host }}:8008/patroni"
+    method: GET
+  register: patroni_api
+  failed_when: false
+
+- name: Display Patroni API status
+  debug:
+    msg: "Patroni API: {{ 'OK' if patroni_api.status == 200 else 'FAILED' }}"
+
+- name: Test PostgreSQL connection
+  command: >
+    sudo -u postgres psql -c "SELECT version();"
+  register: pg_connection
+  failed_when: false
+
+- name: Display PostgreSQL connection status
+  debug:
+    msg: "PostgreSQL connection: {{ 'OK' if pg_connection.rc == 0 else 'FAILED' }}"
+
+- name: Check replication status
+  command: >
+    sudo -u postgres psql -t -c "SELECT CASE WHEN pg_is_in_recovery() THEN 'replica' ELSE 'master' END;"
+  register: pg_role
+  failed_when: false
+
+- name: Display node role
+  debug:
+    msg: "{{ inventory_hostname }} is {{ pg_role.stdout.strip() if pg_role.rc == 0 else 'UNKNOWN' }}"
+
+- name: Verify TimescaleDB extension
+  command: >
+    sudo -u postgres psql -t -c "SELECT installed_version FROM pg_available_extensions WHERE name = 'timescaledb';"
+  register: timescaledb_check
+  failed_when: false
+
+- name: Show verification summary
+  debug:
+    msg: |
+      ========================================
+      Node: {{ inventory_hostname }}
+      ========================================
+      etcd Health: {{ 'OK' if etcd_health.rc == 0 else 'FAILED' }}
+      Patroni API: {{ 'OK' if patroni_api.status == 200 else 'FAILED' }}
+      PostgreSQL: {{ 'OK' if pg_connection.rc == 0 else 'FAILED' }}
+      Role: {{ pg_role.stdout.strip() if pg_role.rc == 0 else 'UNKNOWN' }}
+      TimescaleDB: {{ timescaledb_check.stdout.strip() if timescaledb_check.rc == 0 else 'NOT INSTALLED' }}
+      ========================================
+
+- name: Get Patroni cluster status
+  command: patronictl -c /etc/patroni/patroni.yml list
+  register: patroni_status
+  changed_when: false
+  failed_when: false
+  run_once: true
+  delegate_to: "{{ groups['postgres_nodes'][0] }}"
+
+- name: Show Patroni cluster status
+  debug:
+    var: patroni_status.stdout_lines
+  run_once: true
+
+- name: Run replication test (create table on master)
+  shell: |
+    MASTER_IP=$(patronictl -c /etc/patroni/patroni.yml list | grep Leader | awk '{print $4}' | cut -d':' -f1)
+    if [ -n "$MASTER_IP" ]; then
+      PGPASSWORD=postgres psql -U postgres -h $MASTER_IP -c "
+        DROP TABLE IF EXISTS ha_test;
+        CREATE TABLE ha_test (id int, test_data text, created_at timestamp default now());
+        INSERT INTO ha_test (id, test_data) VALUES (1, 'Replication test data');
+      "
+    fi
+  run_once: true
+  delegate_to: "{{ groups['postgres_nodes'][0] }}"
+  ignore_errors: yes
+
+- name: Wait for replication
+  pause:
+    seconds: 3
+  run_once: true
+
+- name: Verify replication on all nodes
+  shell: |
+    PGPASSWORD=postgres psql -U postgres -h {{ ansible_host }} -c "SELECT COUNT(*) FROM ha_test;" 2>/dev/null || echo "0"
+  register: replica_check
+  changed_when: false
+  failed_when: false
+
+- name: Show replication test results
+  debug:
+    msg: "{{ inventory_hostname }}: {{ 'Replication OK' if replica_check.stdout.strip() == '1' else 'Replication FAILED' }}"
+
+## 9. Testing Scripts
+
+### test_network.sh (Create this file)
+```bash
+#!/bin/bash
+# test_network.sh
+
+echo "=== Network Connectivity Test ==="
+DB1_IP="10.116.238.92"
+DB2_IP="10.116.238.25"
+DB3_IP="10.116.238.228"
+
+servers=("$DB1_IP" "$DB2_IP" "$DB3_IP")
+ports=(2379 2380 5432 6032 6033 8008)
+
+for server in "${servers[@]}"; do
+    echo "Testing $server..."
+    for port in "${ports[@]}"; do
+        if nc -z -w3 "$server" "$port" 2>/dev/null; then
+            echo "  ✓ Port $port is open"
+        else
+            echo "  ✗ Port $port is closed"
+        fi
+    done
+    echo
+done

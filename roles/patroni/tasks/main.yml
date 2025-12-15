@@ -1,0 +1,366 @@
+---
+- name: Stop Patroni service if running
+  systemd:
+    name: patroni
+    state: stopped
+  ignore_errors: yes
+
+- name: Stop PostgreSQL service before Patroni setup
+  systemd:
+    name: postgresql
+    state: stopped
+    enabled: false
+  ignore_errors: yes
+
+- name: Remove existing Patroni installations
+  shell: |
+    rm -f /usr/local/bin/patroni
+    rm -rf /opt/pipx
+    pipx uninstall patroni 2>/dev/null || true
+  ignore_errors: yes
+
+- name: Install Patroni dependencies
+  apt:
+    name:
+      - python3-psycopg2
+      - python3-setuptools
+      - python3-venv
+      - pipx
+      - python3-pip
+      - wget
+      - tar
+    state: present
+    update_cache: yes
+
+# ---------------- etcd installation ----------------
+- name: Download etcd release tarball
+  get_url:
+    url: "https://github.com/etcd-io/etcd/releases/download/v3.5.16/etcd-v3.5.16-linux-amd64.tar.gz"
+    dest: /tmp/etcd.tar.gz
+    mode: '0644'
+
+- name: Extract etcd tarball
+  unarchive:
+    src: /tmp/etcd.tar.gz
+    dest: /usr/local
+    remote_src: yes
+    creates: /usr/local/etcd-v3.5.16-linux-amd64
+
+- name: Move etcd binaries
+  command: "mv /usr/local/etcd-v3.5.16-linux-amd64/{{ item }} /usr/local/bin/{{ item }}"
+  args:
+    creates: "/usr/local/bin/{{ item }}"
+  with_items:
+    - etcd
+    - etcdctl
+
+# ---------------- etcd data dir reset ----------------
+- name: Stop etcd and patroni services completely
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  ignore_errors: yes
+  loop:
+    - etcd
+    - patroni
+
+- name: Wait for services to stop
+  pause:
+    seconds: 5
+
+- name: Check if etcd data directory exists
+  stat:
+    path: /var/lib/etcd/member
+  register: etcd_data_exists
+
+- name: Determine etcd cluster state
+  set_fact:
+    etcd_cluster_state: "{{ 'existing' if etcd_data_exists.stat.exists and not (force_reset | default(false) | bool) else 'new' }}"
+
+- name: Wipe old etcd data dir (only if force_reset is true)
+  shell: rm -rf /var/lib/etcd/*
+  become: yes
+  when: force_reset | default(false) | bool
+
+- name: Ensure etcd data dir exists
+  file:
+    path: /var/lib/etcd
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  become: yes
+
+# ---------------- etcd systemd unit ----------------
+- name: Create etcd systemd unit
+  copy:
+    dest: /etc/systemd/system/etcd.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=etcd key-value store
+      Documentation=https://etcd.io
+      After=network.target
+
+      [Service]
+      ExecStart=/usr/local/bin/etcd \
+        --name {{ inventory_hostname }} \
+        --data-dir /var/lib/etcd \
+        --listen-client-urls http://0.0.0.0:2379 \
+        --advertise-client-urls http://{{ private_ip }}:2379 \
+        --listen-peer-urls http://0.0.0.0:2380 \
+        --initial-advertise-peer-urls http://{{ private_ip }}:2380 \
+        --initial-cluster {{ etcd_initial_cluster }} \
+        --initial-cluster-state {{ etcd_cluster_state }} \
+        --initial-cluster-token patroni-etcd \
+        --heartbeat-interval 1000 \
+        --election-timeout 5000
+      Restart=always
+      RestartSec=5
+      LimitNOFILE=65536
+
+      [Install]
+      WantedBy=multi-user.target
+
+- name: Reload systemd for etcd
+  systemd:
+    daemon_reload: yes
+
+# Start etcd sequentially for new clusters
+- name: Start etcd on first node (new cluster only)
+  systemd:
+    name: etcd
+    state: started
+    enabled: true
+  when: 
+    - inventory_hostname == groups['postgres_nodes'][0]
+    - etcd_cluster_state == 'new'
+
+- name: Wait for first etcd node to be ready (new cluster only)
+  wait_for:
+    port: 2379
+    host: localhost
+    delay: 10
+    timeout: 60
+  when: 
+    - inventory_hostname == groups['postgres_nodes'][0]
+    - etcd_cluster_state == 'new'
+
+- name: Start etcd on remaining nodes (new cluster)
+  systemd:
+    name: etcd
+    state: started
+    enabled: true
+  when: 
+    - inventory_hostname != groups['postgres_nodes'][0]
+    - etcd_cluster_state == 'new'
+
+# For existing clusters, start all nodes simultaneously
+- name: Start etcd on all nodes (existing cluster)
+  systemd:
+    name: etcd
+    state: started
+    enabled: true
+  when: etcd_cluster_state == 'existing'
+
+- name: Wait for local etcd to be responsive
+  wait_for:
+    port: 2379
+    host: localhost
+    delay: 5
+    timeout: 60
+
+# ---------------- wait for etcd cluster health ----------------
+- name: Wait until local etcd is healthy
+  shell: /usr/local/bin/etcdctl --endpoints=http://localhost:2379 endpoint health
+  register: etcd_health
+  retries: 5
+  delay: 10
+  until: etcd_health.rc == 0
+  failed_when: false
+
+# ---------------- Patroni installation ----------------
+- name: Backup existing PostgreSQL data
+  shell: |
+    if [ -d "/var/lib/postgresql/{{ postgres_version }}/main" ] && [ "$(ls -A /var/lib/postgresql/{{ postgres_version }}/main 2>/dev/null)" ]; then
+      mv /var/lib/postgresql/{{ postgres_version }}/main /var/lib/postgresql/{{ postgres_version }}/main.backup.$(date +%s)
+    fi
+  become: yes
+
+- name: Create empty data directory for Patroni
+  file:
+    path: /var/lib/postgresql/{{ postgres_version }}/main
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0700'
+
+- name: Install Patroni via pipx system-wide
+  shell: |
+    export PIPX_HOME=/opt/pipx
+    export PIPX_BIN_DIR=/usr/local/bin
+    pipx install "patroni[etcd]" --force
+    pipx inject patroni psycopg2-binary --force
+  args:
+    creates: /usr/local/bin/patroni
+  become: yes
+
+- name: Ensure Patroni binary is executable
+  file:
+    path: /usr/local/bin/patroni
+    mode: '0755'
+    owner: root
+    group: root
+
+- name: Give postgres user sudo access to patroni
+  lineinfile:
+    path: /etc/sudoers.d/patroni
+    line: "postgres ALL=(ALL) NOPASSWD: /usr/local/bin/patroni"
+    create: yes
+    mode: '0440'
+
+- name: Create Patroni config directory
+  file:
+    path: /etc/patroni
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0755'
+
+- name: Deploy Patroni config
+  copy:
+    dest: /etc/patroni/patroni.yml
+    owner: postgres
+    group: postgres
+    mode: '0644'
+    content: |
+      scope: {{ cluster_name }}
+      namespace: /db/
+      name: {{ inventory_hostname }}
+
+      restapi:
+        listen: 0.0.0.0:8008
+        connect_address: {{ private_ip }}:8008
+
+      etcd:
+        hosts: "{{ etcd_endpoints }}"
+
+      bootstrap:
+        dcs:
+          ttl: 30
+          loop_wait: 10
+          retry_timeout: 30
+          maximum_lag_on_failover: 1048576
+          postgresql:
+            use_pg_rewind: true
+            parameters:
+              wal_level: replica
+              hot_standby: "on"
+              max_wal_senders: 10
+              max_replication_slots: 10
+              wal_keep_size: 8
+              hot_standby_feedback: "on"
+              wal_log_hints: "on"
+              max_wal_size: 1GB
+              min_wal_size: 80MB
+              checkpoint_completion_target: 0.9
+              shared_preload_libraries: 'timescaledb'
+
+        initdb:
+        - encoding: UTF8
+        - data-checksums
+
+        pg_hba:
+        - host replication replicator 0.0.0.0/0 md5
+        - host all all 0.0.0.0/0 md5
+        - local all postgres peer
+        - local all all peer
+
+        users:
+          replicator:
+            password: {{ replication_password }}
+            options:
+              - replication
+
+        post_bootstrap: |
+          #!/bin/bash
+          sleep 5
+          sudo -u postgres psql -c "CREATE EXTENSION IF NOT EXISTS timescaledb;" || true
+
+      postgresql:
+        listen: 0.0.0.0:5432
+        connect_address: {{ private_ip }}:5432
+        data_dir: /var/lib/postgresql/{{ postgres_version }}/main
+        bin_dir: /usr/lib/postgresql/{{ postgres_version }}/bin
+        authentication:
+          superuser:
+            username: postgres
+            password: {{ postgres_password }}
+          replication:
+            username: replicator
+            password: {{ replication_password }}
+        parameters:
+          wal_level: replica
+          hot_standby: "on"
+          max_wal_senders: 10
+          max_replication_slots: 10
+          wal_keep_size: 8
+          hot_standby_feedback: "on"
+          wal_log_hints: "on"
+          max_wal_size: 1GB
+          min_wal_size: 80MB
+          checkpoint_completion_target: 0.9
+          shared_preload_libraries: 'timescaledb'
+
+      tags:
+        nofailover: false
+        noloadbalance: false
+        clonefrom: false
+        nosync: false
+
+- name: Create systemd unit for Patroni
+  copy:
+    dest: /etc/systemd/system/patroni.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Patroni service
+      After=network.target etcd.service
+      Wants=etcd.service
+
+      [Service]
+      User=postgres
+      Group=postgres
+      ExecStart=sudo /usr/local/bin/patroni /etc/patroni/patroni.yml
+      Restart=always
+      RestartSec=5
+      Environment=PATH=/usr/local/bin:/usr/bin:/bin
+      KillMode=mixed
+      KillSignal=SIGINT
+      TimeoutSec=30
+
+      [Install]
+      WantedBy=multi-user.target
+
+- name: Reload systemd
+  systemd:
+    daemon_reload: yes
+
+- name: Check etcd health before starting Patroni
+  shell: /usr/local/bin/etcdctl --endpoints=http://localhost:2379 endpoint health
+  register: etcd_status
+  ignore_errors: yes
+
+- name: Start and enable Patroni
+  systemd:
+    name: patroni
+    state: started
+    enabled: true
+
+- name: Wait for Patroni to be ready
+  wait_for:
+    port: 8008
+    host: localhost
+    delay: 15
+    timeout: 180

@@ -1,0 +1,35 @@
+---
+- name: Setup PostgreSQL HA Cluster
+  hosts: postgres_nodes
+  become: yes
+  gather_facts: yes
+  
+  vars:
+    postgres_password: "postgres"
+    replication_password: "replpass"
+    force_reset: false  # Change to true for complete reinstall
+  
+  roles:
+    - common
+    - postgres
+    - patroni
+
+- name: Setup ProxySQL
+  hosts: proxysql_nodes
+  become: yes
+  gather_facts: yes
+  
+  vars:
+    postgres_password: "postgres"
+    replication_password: "replpass"
+  
+  roles:
+    - proxysql
+
+- name: Verify Installation
+  hosts: postgres_nodes
+  become: yes
+  gather_facts: yes
+  
+  roles:
+    - verify

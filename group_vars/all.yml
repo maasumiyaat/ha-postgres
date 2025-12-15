@@ -1,0 +1,15 @@
+---
+# PostgreSQL Configuration
+postgres_version: 17
+cluster_name: postgres-ha
+
+# Authentication
+postgres_password: postgres
+replication_password: replpass
+
+# Network settings (auto-generated from inventory)
+etcd_initial_cluster: "{{ groups['postgres_nodes'] | map('extract', hostvars, 'inventory_hostname') | zip(groups['postgres_nodes'] | map('extract', hostvars, 'private_ip')) | map('join', '=http://') | map('regex_replace', '$', ':2380') | join(',') }}"
+etcd_endpoints: "{{ groups['postgres_nodes'] | map('extract', hostvars, 'private_ip') | map('regex_replace', '^(.*)$', 'http://\\1:2379') | join(',') }}"
+
+# Cluster settings
+force_reset: false

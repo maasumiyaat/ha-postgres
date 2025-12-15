@@ -1,0 +1,277 @@
+---
+- name: Install prerequisites for ProxySQL
+  apt:
+    name:
+      - curl
+      - gnupg
+      - lsb-release
+      - mysql-client-core-8.0
+    state: present
+    update_cache: yes
+
+- name: Add ProxySQL repository key
+  shell: |
+    curl -fsSL https://repo.proxysql.com/ProxySQL/proxysql-2.6.x/repo_pub_key | gpg --dearmor -o /etc/apt/trusted.gpg.d/proxysql.gpg
+    chmod 644 /etc/apt/trusted.gpg.d/proxysql.gpg
+  args:
+    creates: /etc/apt/trusted.gpg.d/proxysql.gpg
+
+- name: Add ProxySQL repository
+  shell: |
+    echo "deb [signed-by=/etc/apt/trusted.gpg.d/proxysql.gpg] https://repo.proxysql.com/ProxySQL/proxysql-2.6.x/$(lsb_release -sc)/ ./" > /etc/apt/sources.list.d/proxysql.list
+  args:
+    creates: /etc/apt/sources.list.d/proxysql.list
+
+- name: Update apt cache for ProxySQL
+  apt:
+    update_cache: yes
+    cache_valid_time: 0
+
+- name: Install ProxySQL
+  apt:
+    name: proxysql
+    state: present
+
+- name: Stop ProxySQL for initial configuration
+  systemd:
+    name: proxysql
+    state: stopped
+
+- name: Remove existing ProxySQL database
+  file:
+    path: /var/lib/proxysql/proxysql.db
+    state: absent
+
+- name: Configure ProxySQL for PostgreSQL cluster
+  copy:
+    dest: /etc/proxysql.cnf
+    content: |
+      datadir="/var/lib/proxysql"
+      errorlog="/var/lib/proxysql/proxysql.log"
+      
+      admin_variables=
+      {
+        admin_credentials="admin:admin"
+        mysql_ifaces="0.0.0.0:6032"
+        web_enabled=true
+        web_port=6080
+        web_verbosity=0
+        prometheus_memory_metrics=false
+      }
+      
+      mysql_variables=
+      {
+        threads=4
+        max_connections=2048
+        default_query_delay=0
+        default_query_timeout=36000000
+        have_compress=true
+        poll_timeout=2000
+        interfaces="0.0.0.0:6033"
+        default_schema="postgres"
+        server_version="5.7.30"
+        connect_timeout_server=10000
+        monitor_username="postgres"
+        monitor_password="{{ postgres_password }}"
+        monitor_history=600000
+        monitor_connect_interval=60000
+        monitor_ping_interval=10000
+        monitor_read_only_interval=1500
+        monitor_read_only_timeout=500
+        ping_interval_server_msec=120000
+        ping_timeout_server=500
+        commands_stats=true
+        sessions_sort=true
+        connect_retries_on_failure=10
+      }
+      
+      # PostgreSQL backend servers - Auto-discovery through Patroni API
+      mysql_servers =
+      (
+{% for host in groups['postgres_nodes'] %}
+        { address="{{ hostvars[host]['private_ip'] }}", port=5432, hostgroup=0, weight=1000, max_connections=1000 },
+{% endfor %}
+      )
+      
+      # PostgreSQL users
+      mysql_users =
+      (
+        { username = "postgres", password = "{{ postgres_password }}", default_hostgroup = 0, max_connections=1000, active = 1 }
+      )
+      
+      # Query routing rules - All queries go to current master (ProxySQL will handle routing)
+      mysql_query_rules =
+      (
+        {
+          rule_id=1
+          active=1
+          match_pattern=".*"
+          destination_hostgroup=0
+          apply=1
+          comment="Route all queries to active master"
+        }
+      )
+      
+      # ProxySQL Cluster (if you want to add more ProxySQL instances later)
+      proxysql_servers =
+      (
+      )
+    backup: yes
+
+- name: Create ProxySQL PostgreSQL monitoring script
+  copy:
+    dest: /usr/local/bin/proxysql_postgres_monitor.py
+    mode: '0755'
+    content: |
+      #!/usr/bin/env python3
+      import time
+      import requests
+      import pymysql
+      import json
+      import sys
+      
+      def get_patroni_master():
+          """Find current PostgreSQL master through Patroni API"""
+          postgres_nodes = [
+{% for host in groups['postgres_nodes'] %}
+              "{{ hostvars[host]['private_ip'] }}",
+{% endfor %}
+          ]
+          
+          for node in postgres_nodes:
+              try:
+                  response = requests.get(f"http://{node}:8008/patroni", timeout=2)
+                  data = response.json()
+                  if data.get('role') == 'master':
+                      return node
+              except:
+                  continue
+          return None
+      
+      def update_proxysql_servers():
+          """Update ProxySQL server configuration based on Patroni status"""
+          try:
+              # Connect to ProxySQL admin
+              conn = pymysql.connect(
+                  host='127.0.0.1',
+                  port=6032,
+                  user='admin',
+                  password='admin'
+              )
+              cursor = conn.cursor()
+              
+              # Get current master
+              master_ip = get_patroni_master()
+              if not master_ip:
+                  print("No master found!")
+                  return
+              
+              print(f"Current master: {master_ip}")
+              
+              # Update server hostgroups - master in hostgroup 0, replicas in hostgroup 1
+              postgres_nodes = [
+{% for host in groups['postgres_nodes'] %}
+                  "{{ hostvars[host]['private_ip'] }}",
+{% endfor %}
+              ]
+              
+              # Clear current servers
+              cursor.execute("DELETE FROM mysql_servers")
+              
+              # Add servers with correct hostgroups
+              for node in postgres_nodes:
+                  if node == master_ip:
+                      # Master - hostgroup 0
+                      cursor.execute(f"""
+                          INSERT INTO mysql_servers (address, port, hostgroup, weight, max_connections, status) 
+                          VALUES ('{node}', 5432, 0, 1000, 1000, 'ONLINE')
+                      """)
+                  else:
+                      # Replica - hostgroup 1 
+                      cursor.execute(f"""
+                          INSERT INTO mysql_servers (address, port, hostgroup, weight, max_connections, status) 
+                          VALUES ('{node}', 5432, 1, 1000, 1000, 'ONLINE')
+                      """)
+              
+              # Load configuration to runtime
+              cursor.execute("LOAD MYSQL SERVERS TO RUNTIME")
+              cursor.execute("SAVE MYSQL SERVERS TO DISK")
+              
+              print("ProxySQL servers updated successfully")
+              
+              conn.close()
+              
+          except Exception as e:
+              print(f"Error updating ProxySQL: {e}")
+      
+      if __name__ == "__main__":
+          update_proxysql_servers()
+
+- name: Create ProxySQL systemd override directory
+  file:
+    path: /etc/systemd/system/proxysql.service.d
+    state: directory
+    mode: '0755'
+
+- name: Create ProxySQL systemd override
+  copy:
+    dest: /etc/systemd/system/proxysql.service.d/override.conf
+    content: |
+      [Service]
+      ExecStartPost=/bin/sleep 10
+      ExecStartPost=/usr/local/bin/proxysql_postgres_monitor.py
+
+- name: Reload systemd
+  systemd:
+    daemon_reload: yes
+
+- name: Start and enable ProxySQL
+  systemd:
+    name: proxysql
+    state: started
+    enabled: true
+
+- name: Wait for ProxySQL to be ready
+  wait_for:
+    port: 6033
+    host: 0.0.0.0
+    delay: 10
+    timeout: 60
+
+- name: Setup ProxySQL monitoring cron job
+  cron:
+    name: "ProxySQL PostgreSQL monitoring"
+    minute: "*/2"
+    job: "/usr/local/bin/proxysql_postgres_monitor.py >> /var/log/proxysql_monitor.log 2>&1"
+
+- name: Install pymysql for ProxySQL management
+  pip:
+    name: pymysql
+    state: present
+
+- name: Run initial ProxySQL configuration update
+  command: /usr/local/bin/proxysql_postgres_monitor.py
+  ignore_errors: yes
+
+- name: Display ProxySQL connection information
+  debug:
+    msg: |
+      ========================================
+      ProxySQL is now running on {{ inventory_hostname }}
+      ========================================
+      Application Connection: 
+        Host: {{ ansible_host }}
+        Port: 6033
+        Connection String: postgresql://postgres:{{ postgres_password }}@{{ ansible_host }}:6033/your_database
+      
+      Admin Interface:
+        URL: http://{{ ansible_host }}:6032
+        Username: admin
+        Password: admin
+      
+      Web Interface:
+        URL: http://{{ ansible_host }}:6080
+      
+      NOTE: ProxySQL will automatically route connections to the current Patroni master
+      The monitoring script runs every 2 minutes to update server assignments
+      ========================================

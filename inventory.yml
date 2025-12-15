@@ -1,0 +1,24 @@
+all:
+  vars:
+    ansible_user: root
+    postgres_version: 17
+    cluster_name: postgres-ha
+    
+  children:
+    postgres_nodes:
+      hosts:
+        db1:
+          ansible_host: 163.61.156.96
+          private_ip: 10.116.238.92
+        db2:
+          ansible_host: 163.61.156.98
+          private_ip: 10.116.238.25
+        db3:
+          ansible_host: 163.61.156.94
+          private_ip: 10.116.238.228
+    
+    proxysql_nodes:
+      hosts:
+        db1:  # ProxySQL runs on db1
+          ansible_host: 163.61.156.96
+          private_ip: 10.116.238.92
